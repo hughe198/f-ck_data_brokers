@@ -52,3 +52,4 @@ only-include = ["src", "tests", "fuck_data_brokers.py", "README.md", "LICENSE", 
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fuck_data_brokers"]
+include = ["src/fuck_data_brokers/web/**"]

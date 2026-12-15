@@ -100,6 +100,29 @@ You do not need to pay for an email service. Pick whichever is easier.
 
 A separate mailbox can keep replies out of your main inbox. [Using Hide My Email or another alias?](#can-i-use-hide-my-email-for-broker-replies)
 
+## Use the local web dashboard
+
+The optional dashboard puts your existing requests in a local browser interface. It can send prepared letters through Gmail and look for replies that contain the request reference. The server listens only on `127.0.0.1`.
+
+1. In Google Cloud Console, create an OAuth client ID for a **Web application**, add `http://127.0.0.1:8765/oauth/callback` as an authorised redirect URI, and enable the Gmail API. For a personal local app in Testing mode, add your Google account as a test user.
+2. In PowerShell, set the OAuth client values for this terminal, then start the dashboard:
+
+```
+$env:FDB_GOOGLE_CLIENT_ID = "your-client-id"
+$env:FDB_GOOGLE_CLIENT_SECRET = "your-client-secret"
+python -m fuck_data_brokers.web
+```
+
+Open the local page and choose **Connect Gmail**. Google asks for permission to send and read mail, and to manage labels so tracked broker messages can be organized. The token is stored in your local `FDB_HOME` folder (or `~/.fuck_data_brokers`) with restricted file permissions. Each letter is sent only when you press its send button. The app requests gmail.modify to apply the Data_brokers label and archive matched replies. Click Update Gmail access after adding the scope in Google Auth Platform. The connected Gmail address must match the sender address in your profile. Tailwind styling is loaded from its CDN, so the page needs an internet connection for those styles.
+
+The dashboard’s **Gmail setup guide** link walks through creating the OAuth client, adding the local redirect URI, and setting the client ID and secret in PowerShell.
+
+The dashboard also has a paced batch button: it sends prepared letters one per minute, up to 450 messages in the previous day. The cap checks both the local tracker and Gmail's Sent folder, so mail sent elsewhere from the same Gmail account counts too. If the daily cap is reached, start another batch after enough time has passed. Pacing and the cap reduce sudden bursts but cannot guarantee Gmail will accept every message or keep it out of spam; Gmail applies its own sending and abuse checks.
+
+The dashboard reports when Gmail accepted a message and when a matched reply was processed. Gmail does not provide a general read receipt; acceptance by Gmail alone does not prove delivery.
+
+The Gmail panel has a **Create Data_brokers label and sort mail** button. It labels tracked sent broker conversations and trusted matched replies, and removes the Inbox label from the entire conversation so it appears under **Data_brokers** rather than Inbox. Dashboard-sent messages are labelled automatically; tracked messages sent manually are picked up when you check replies. New matched replies are labelled and archived when you check replies. In the request table, **Gmail** opens a sent conversation (or searches Gmail by the request reference for messages sent manually), and **Forms to fill** filters requests that are waiting for a form submission. **Open form** uses the broker form link already recorded for that request. After you submit it, check **I've filled out the form** to record the submission and start the response clock. The request becomes sent and waiting; it is marked done only after the broker says it deleted your data or found no record.
+
 ## Put it on a schedule
 
 One command does everything that needs no decision from you:
