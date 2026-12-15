@@ -342,9 +342,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state = storage.load(); summary = tracker.status(state)
                 rows = tracker.listing(state, size=10000)['rows']
                 by_ref = {r['ref']: r for r in state['requests'].values()}
+                answer_waiting_refs = {item.get('ref') for item in state.get('mail', [])
+                                       if str(item.get('label', '')).startswith('answer-')}
                 requests = []
                 for row in rows:
                     req = by_ref[row['ref']]
+                    if req.get('state') == 'answered' and row['ref'] in answer_waiting_refs:
+                        row = dict(row, state=tracker.STATE_WORDS['answer_waiting'])
                     broker = state['brokers'].get(req['broker'], {})
                     thread_id = req.get('gmail_thread_id', '')
                     gmail_url = ''
