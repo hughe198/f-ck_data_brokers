@@ -104,6 +104,8 @@ A separate mailbox can keep replies out of your main inbox. [Using Hide My Email
 
 The optional dashboard puts your existing requests in a local browser interface. It can send prepared letters through Gmail and look for replies that contain the request reference. The server listens only on `127.0.0.1`.
 
+> **A note from me:** I built this frontend as a local control panel for the existing request tracker. It does not use AI to write, read, classify, or send email; letters come from this repository’s templates and rules. When I connect Gmail, the app uses Google OAuth and the Gmail API to send messages, look for matching replies, and manage the `Data_brokers` label and Inbox status. Gmail access is limited to the scopes and actions described below, and the OAuth token is stored on this computer.
+
 1. In Google Cloud Console, create an OAuth client ID for a **Web application**, add `http://127.0.0.1:8765/oauth/callback` as an authorised redirect URI, and enable the Gmail API. For a personal local app in Testing mode, add your Google account as a test user.
 2. In PowerShell, set the OAuth client values for this terminal, then start the dashboard:
 
