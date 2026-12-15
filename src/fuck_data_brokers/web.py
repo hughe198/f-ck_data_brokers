@@ -25,6 +25,7 @@ WEB = Path(__file__).with_name('web')
 SEND_BATCH_SIZE = 450
 SEND_INTERVAL = 60
 SEND_DAILY_CAP = 450
+AUTO_REPLY_SYNC_INTERVAL = 5 * 60
 
 
 def _json(url, data=None, headers=None):
@@ -232,6 +233,87 @@ def _run_send_job(server, refs):
         job['message'] = 'Batch complete. Sent ' + str(job['sent']) + ' of ' + str(job['total']) + '.'
 
 
+def _sync_gmail_replies():
+    token = _token()
+    has_modify = bool(token and 'https://www.googleapis.com/auth/gmail.modify' in token.get('scope', '').split())
+    label_id = _ensure_label() if has_modify else ''
+    result = _gmail('messages?maxResults=100&q=' + urllib.parse.quote('newer_than:180d'))
+    ids = [m['id'] for m in result.get('messages', [])]
+    page_token = ''
+    while True:
+        sent_page = _gmail('messages?maxResults=500&q=' + urllib.parse.quote('in:sent newer_than:1d subject:req-') +
+                           ('&pageToken=' + urllib.parse.quote(page_token, safe='') if page_token else ''))
+        ids.extend(m['id'] for m in sent_page.get('messages', []))
+        page_token = sent_page.get('nextPageToken', '')
+        if not page_token:
+            break
+    ids = list(dict.fromkeys(ids))
+    changed, reply_thread_ids = [], []
+    with storage.one_at_a_time():
+        state = storage.load()
+        already_seen_sent = {mid for request in state['requests'].values()
+                             for mid in ([request.get('gmail_message_id', '')] + request.get('gmail_sent_message_ids', [])) if mid}
+        ids = [mid for mid in ids if mid not in already_seen_sent]
+        state_changed = False
+        own_addresses = {address.lower() for address in person.own_emails(state.get('profile') or {})}
+        gmail_address = _gmail('profile').get('emailAddress', '').lower()
+        if gmail_address:
+            own_addresses.add(gmail_address)
+        for mid in ids:
+            msg = _gmail('messages/' + mid + '?format=full')
+            header_list = msg.get('payload', {}).get('headers', [])
+            headers = {h['name'].lower(): h['value'] for h in header_list}
+            full = ' '.join([headers.get('subject', ''), headers.get('to', ''), headers.get('from', ''), headers.get('message-id', ''), headers.get('references', '')])
+            match = next((r for r in state['requests'].values() if r.get('sent_at') and (r['ref'].lower() in full.lower() or any(i.strip('<>') in full for i in r.get('sent_ids', [])))), None)
+            broker = state['brokers'].get(match['broker'], {}) if match else {}
+            sender = addresses.sender(headers.get('from', ''))
+            sender_domain, broker_domain = addresses.plain_domain(sender), addresses.email_domain(broker.get('email'))
+            recipients = {address.lower() for _, address in email.utils.getaddresses([headers.get('to', '')])}
+            own_sent = bool(match and 'SENT' in msg.get('labelIds', []) and sender in own_addresses and
+                            match['ref'].lower() in headers.get('subject', '').lower() and (broker.get('email') or '').lower() in recipients)
+            if own_sent:
+                if msg.get('threadId'):
+                    reply_thread_ids.append(msg['threadId'])
+                match.setdefault('gmail_sent_message_ids', []).append(mid)
+                match['gmail_thread_id'] = msg.get('threadId', '')
+                state_changed = True
+                continue
+            auth = email.message.EmailMessage()
+            for h in header_list:
+                if h['name'].lower() == 'authentication-results':
+                    auth['Authentication-Results'] = h['value']
+            trusted_sender = sender == (broker.get('email') or '').lower() or (broker_domain not in inbound.SHARED_MAIL and sender_domain == broker_domain)
+            if match and trusted_sender and not inbound.fails_sender_checks(auth):
+                if mid not in match.setdefault('gmail_message_ids', []):
+                    body = _plain_body(msg.get('payload', {}))
+                    if body:
+                        replies.read_reply(state, match['ref'], body)
+                        match['gmail_message_ids'].append(mid)
+                        match['gmail_thread_id'] = msg.get('threadId', '')
+                        changed.append(match['ref'])
+                        if msg.get('threadId'):
+                            reply_thread_ids.append(msg['threadId'])
+        if changed or state_changed:
+            storage.save(state)
+    if reply_thread_ids and label_id:
+        _label_threads(reply_thread_ids, label_id, archive=True)
+    return {'ok': True, 'updated': len(set(changed)), 'labeled': len(set(reply_thread_ids)) if label_id else 0}
+
+
+def _auto_reply_sync_loop(server):
+    while not server.auto_reply_sync_stop.wait(AUTO_REPLY_SYNC_INTERVAL):
+        if server.send_job.get('running') or server.organize_job.get('running'):
+            continue
+        if not server.reply_sync_lock.acquire(blocking=False):
+            continue
+        try:
+            _sync_gmail_replies()
+        except Exception as problem:
+            print('Automatic Gmail reply check failed: ' + (str(problem) or type(problem).__name__)[:160])
+        finally:
+            server.reply_sync_lock.release()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -366,70 +448,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json({'error': str(err)}, 400)
             return
         if parsed.path == '/api/sync':
+            if not self.server.reply_sync_lock.acquire(blocking=False):
+                self.send_json({'error': 'A reply check is already running. Try again shortly.'}, 409)
+                return
             try:
-                token = _token()
-                has_modify = bool(token and 'https://www.googleapis.com/auth/gmail.modify' in token.get('scope', '').split())
-                label_id = _ensure_label() if has_modify else ''
-                result = _gmail('messages?maxResults=100&q=' + urllib.parse.quote('newer_than:180d'))
-                ids = [m['id'] for m in result.get('messages', [])]
-                page_token = ''
-                while True:
-                    sent_page = _gmail('messages?maxResults=500&q=' + urllib.parse.quote('in:sent newer_than:1d subject:req-') +
-                                       ('&pageToken=' + urllib.parse.quote(page_token, safe='') if page_token else ''))
-                    ids.extend(m['id'] for m in sent_page.get('messages', []))
-                    page_token = sent_page.get('nextPageToken', '')
-                    if not page_token:
-                        break
-                ids = list(dict.fromkeys(ids))
-                changed, reply_thread_ids = [], []
-                with storage.one_at_a_time():
-                    state = storage.load()
-                    already_seen_sent = {mid for request in state['requests'].values()
-                                         for mid in ([request.get('gmail_message_id', '')] + request.get('gmail_sent_message_ids', [])) if mid}
-                    ids = [mid for mid in ids if mid not in already_seen_sent]
-                    state_changed = False
-                    own_addresses = {address.lower() for address in person.own_emails(state.get('profile') or {})}
-                    gmail_address = _gmail('profile').get('emailAddress', '').lower()
-                    if gmail_address:
-                        own_addresses.add(gmail_address)
-                    for mid in ids:
-                        msg = _gmail('messages/' + mid + '?format=full')
-                        header_list = msg.get('payload', {}).get('headers', [])
-                        headers = {h['name'].lower(): h['value'] for h in header_list}
-                        full = ' '.join([headers.get('subject', ''), headers.get('to', ''), headers.get('from', ''), headers.get('message-id', ''), headers.get('references', '')])
-                        match = next((r for r in state['requests'].values() if r.get('sent_at') and (r['ref'].lower() in full.lower() or any(i.strip('<>') in full for i in r.get('sent_ids', [])))), None)
-                        broker = state['brokers'].get(match['broker'], {}) if match else {}
-                        sender = addresses.sender(headers.get('from', ''))
-                        sender_domain, broker_domain = addresses.plain_domain(sender), addresses.email_domain(broker.get('email'))
-                        recipients = {address.lower() for _, address in email.utils.getaddresses([headers.get('to', '')])}
-                        own_sent = bool(match and 'SENT' in msg.get('labelIds', []) and sender in own_addresses and
-                                        match['ref'].lower() in headers.get('subject', '').lower() and (broker.get('email') or '').lower() in recipients)
-                        if own_sent:
-                            if msg.get('threadId'):
-                                reply_thread_ids.append(msg['threadId'])
-                            match.setdefault('gmail_sent_message_ids', []).append(mid)
-                            match['gmail_thread_id'] = msg.get('threadId', '')
-                            state_changed = True
-                            continue
-                        auth = email.message.EmailMessage()
-                        for h in header_list:
-                            if h['name'].lower() == 'authentication-results': auth['Authentication-Results'] = h['value']
-                        trusted_sender = sender == (broker.get('email') or '').lower() or (broker_domain not in inbound.SHARED_MAIL and sender_domain == broker_domain)
-                        if match and trusted_sender and not inbound.fails_sender_checks(auth):
-                            if mid not in match.setdefault('gmail_message_ids', []):
-                                body = _plain_body(msg.get('payload', {}))
-                                if body:
-                                    replies.read_reply(state, match['ref'], body)
-                                    match['gmail_message_ids'].append(mid)
-                                    match['gmail_thread_id'] = msg.get('threadId', '')
-                                    changed.append(match['ref'])
-                                    if msg.get('threadId'):
-                                        reply_thread_ids.append(msg['threadId'])
-                    if changed or state_changed: storage.save(state)
-                if reply_thread_ids and label_id:
-                    _label_threads(reply_thread_ids, label_id, archive=True)
-                self.send_json({'ok': True, 'updated': len(set(changed)), 'labeled': len(set(reply_thread_ids)) if label_id else 0})
+                self.send_json(_sync_gmail_replies())
             except Exception as err: self.send_json({'error': str(err)}, 400)
+            finally:
+                self.server.reply_sync_lock.release()
             return
         self.send_error(404)
 
@@ -449,11 +475,16 @@ def main():
     server.send_job = {'running': False, 'sent': 0, 'total': 0, 'current': '', 'message': '', 'stop': threading.Event()}
     server.organize_lock = threading.Lock()
     server.organize_job = {'running': False, 'processed': 0, 'total': 0, 'message': '', 'stop': threading.Event()}
+    server.reply_sync_lock = threading.Lock()
+    server.auto_reply_sync_stop = threading.Event()
+    threading.Thread(target=_auto_reply_sync_loop, args=(server,), daemon=True).start()
     print('Dashboard: http://%s:%d (local computer only)' % (HOST, PORT))
     threading.Timer(.6, lambda: webbrowser.open('http://%s:%d' % (HOST, PORT))).start()
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        server.auto_reply_sync_stop.set()
+        server.server_close()
 
 
 if __name__ == '__main__': main()
