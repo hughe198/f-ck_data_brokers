@@ -12,6 +12,12 @@
 
 **Meet the privacy desk: the same tool, now with a Gmail cockpit.** This is a local frontend for the existing `f*ck_data_brokers.py` workflow—not an AI agent. It adds Gmail API access to launch paced batches of prepared broker emails, check for replies every five minutes, and sort matched conversations out of Inbox under `Data_brokers`. No AI or model calls, and no MCP connector required: just this repo’s rules and templates, Google OAuth, and Gmail’s own limits. That can make it a lot “free-er” to use, while keeping you in control of when a send batch starts. [See the dashboard guide](#use-the-local-web-dashboard).
 
+![Privacy desk dashboard overview with private totals hidden](screenshots/dashboard-overview.png)
+
+![Colour-coded request status tabs with live counts hidden](screenshots/status-tabs.png)
+
+## Original README introduction
+
 I remove people's data from data brokers. It is one of my main part-time jobs, and it has been a wild ride.
 
 All I want to do is help people. In the world of AI, that has become next to impossible. From where I sit, data brokers have ramped up production almost 1000x since GPT-4 came out. Every scraper got smarter, every profile got fatter, and every "people search" site got a hundred cousins.

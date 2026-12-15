@@ -5,3 +5,5 @@ dist/
 *.egg-info/
 update.txt
 message.txt
+# Unredacted local capture; use the sanitized README screenshots instead.
+screenshots/screenshot 1.png
