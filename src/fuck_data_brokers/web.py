@@ -3,6 +3,7 @@
 import base64
 import email.message
 import email.utils
+import hashlib
 import http.server
 import json
 import os
@@ -98,21 +99,104 @@ def _send_request(ref):
         configured_address = (state.get('profile') or {}).get('email', '').lower()
         if configured_address and gmail_address != configured_address:
             raise ValueError('Connected Gmail does not match the sender address in your profile.')
+        already_sent = _find_sent_request(ref, broker['email'])
+        if already_sent:
+            _record_gmail_send(state, req, ref, already_sent, recovered=True)
+            return
+        pending = req.get('pending_send') or {}
+        message_id = pending.get('message_id') or email.utils.make_msgid()
         msg = email.message.EmailMessage(); msg['To'] = broker['email']
-        msg['Subject'] = req['subject']; msg['Message-ID'] = email.utils.make_msgid(); msg['X-FDB-Reference'] = ref; msg.set_content(req['body'])
+        msg['Subject'] = req['subject']; msg['Message-ID'] = message_id; msg['X-FDB-Reference'] = ref; msg.set_content(req['body'])
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode().rstrip('=')
+        digest = hashlib.sha256(raw.encode('ascii')).hexdigest()
+        if pending and pending.get('raw_sha256') != digest:
+            raise ValueError('This letter has a saved send attempt but its contents changed. Check Gmail Sent before clearing the pending send record.')
+        if not pending:
+            req['pending_send'] = {'message_id': message_id, 'raw_sha256': digest, 'started_at': clock.now()}
+            storage.save(state)
         sent = _gmail('messages/send', 'POST', {'raw': raw})
-        req.setdefault('sent_ids', []).append(msg['Message-ID'])
-        req['gmail_message_id'] = sent.get('id', '')
-        req['gmail_thread_id'] = sent.get('threadId', '')
-        tracker.mark_sent(state, [ref])
-        storage.save(state)
+        _record_gmail_send(state, req, ref, dict(sent, rfc822MessageId=message_id), recovered=False)
         try:
             label_id = _ensure_label()
             _label_threads([sent.get('threadId')], label_id, archive=False)
         except Exception as problem:
             req.setdefault('log', []).append('Gmail sent the letter, but its Data_brokers label could not be applied: ' + str(problem)[:160])
             storage.save(state)
+
+
+def _gmail_headers(message):
+    return {header.get('name', '').lower(): header.get('value', '')
+            for header in message.get('payload', {}).get('headers', [])}
+
+
+def _find_sent_request(ref, broker_email):
+    """Find a dashboard letter Gmail accepted before the local state was saved."""
+    query = urllib.parse.quote('in:sent "' + ref + '"', safe='')
+    page = _gmail('messages?maxResults=10&q=' + query)
+    for stub in page.get('messages', []):
+        message = _gmail('messages/' + urllib.parse.quote(stub['id'], safe='') +
+                         '?format=metadata&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=X-FDB-Reference')
+        headers = _gmail_headers(message)
+        recipients = {address.lower() for _, address in email.utils.getaddresses([headers.get('to', '')])}
+        # Require our private reference header and intended destination; text matches alone can include replies.
+        if headers.get('x-fdb-reference') == ref and broker_email.lower() in recipients:
+            return dict(message, id=message.get('id', stub['id']), threadId=message.get('threadId', stub.get('threadId', '')),
+                        rfc822MessageId=headers.get('message-id', ''))
+    return None
+
+
+def _record_gmail_send(state, req, ref, sent, recovered=False, save=True):
+    message_id = sent.get('rfc822MessageId') or (req.get('pending_send') or {}).get('message_id')
+    if message_id and message_id not in req.setdefault('sent_ids', []):
+        req['sent_ids'].append(message_id)
+    req['gmail_message_id'] = sent.get('id', '')
+    req['gmail_thread_id'] = sent.get('threadId', '')
+    req.pop('pending_send', None)
+    tracker.mark_sent(state, [ref])
+    if recovered:
+        records.log(req, 'Found in Gmail Sent and recorded after the dashboard had stopped during sending.')
+    if save:
+        storage.save(state)
+
+
+def _reconcile_sent_drafts():
+    """Recover old send records in batches when the dashboard is opened."""
+    with storage.one_at_a_time():
+        state = storage.load()
+        drafts = {ref: req for ref, req in state.get('requests', {}).items()
+                  if req.get('state') == 'draft' and req.get('via') != 'form'
+                  and state.get('brokers', {}).get(req.get('broker'), {}).get('email')}
+        if not drafts:
+            return 0
+        refs = list(drafts)
+        matches = {}
+        for start in range(0, len(refs), 30):
+            chunk = refs[start:start + 30]
+            query = urllib.parse.quote('in:sent {' + ' '.join('"' + ref + '"' for ref in chunk) + '}', safe='')
+            page_token = ''
+            while True:
+                result = _gmail('messages?maxResults=100&q=' + query +
+                                ('&pageToken=' + urllib.parse.quote(page_token, safe='') if page_token else ''))
+                for stub in result.get('messages', []):
+                    message = _gmail('messages/' + urllib.parse.quote(stub['id'], safe='') +
+                                     '?format=metadata&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=X-FDB-Reference')
+                    headers = _gmail_headers(message)
+                    ref = headers.get('x-fdb-reference', '')
+                    request = drafts.get(ref)
+                    recipients = {address.lower() for _, address in email.utils.getaddresses([headers.get('to', '')])}
+                    broker_email = state['brokers'][request['broker']]['email'].lower() if request else ''
+                    if request and broker_email in recipients:
+                        matches[ref] = dict(message, id=message.get('id', stub['id']),
+                                            threadId=message.get('threadId', stub.get('threadId', '')),
+                                            rfc822MessageId=headers.get('message-id', ''))
+                page_token = result.get('nextPageToken', '')
+                if not page_token:
+                    break
+        for ref, sent in matches.items():
+            _record_gmail_send(state, drafts[ref], ref, sent, recovered=True, save=False)
+        if matches:
+            storage.save(state)
+        return len(matches)
 
 
 def _job_snapshot(server):
@@ -325,6 +409,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == '/favicon.ico':
+            data = (WEB / 'privacy-desk.ico').read_bytes(); self.send_response(200); self.send_header('Content-Type', 'image/x-icon'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
         if parsed.path == '/':
             data = (WEB / 'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
         if parsed.path == '/help':
@@ -338,6 +424,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result['expires_at'] = clock.now() + int(result.get('expires_in', 3600)); _token_file().write_text(json.dumps(result), encoding='utf-8'); storage.only_you(_token_file(), 0o600)
             self.send_response(302); self.send_header('Location', '/?gmail=connected'); self.end_headers(); return
         if parsed.path == '/api/dashboard':
+            if time.monotonic() - self.server.last_sent_reconcile >= 60:
+                try:
+                    if _token():
+                        _reconcile_sent_drafts()
+                        self.server.last_sent_reconcile = time.monotonic()
+                except Exception as problem:
+                    self.server.last_sent_reconcile = time.monotonic()
+                    print('Gmail sent-message recovery failed: ' + (str(problem) or type(problem).__name__)[:160])
             with storage.one_at_a_time():
                 state = storage.load(); summary = tracker.status(state)
                 rows = tracker.listing(state, size=10000)['rows']
@@ -479,6 +573,7 @@ def main():
     server.send_job = {'running': False, 'sent': 0, 'total': 0, 'current': '', 'message': '', 'stop': threading.Event()}
     server.organize_lock = threading.Lock()
     server.organize_job = {'running': False, 'processed': 0, 'total': 0, 'message': '', 'stop': threading.Event()}
+    server.last_sent_reconcile = 0
     server.reply_sync_lock = threading.Lock()
     server.auto_reply_sync_stop = threading.Event()
     threading.Thread(target=_auto_reply_sync_loop, args=(server,), daemon=True).start()
